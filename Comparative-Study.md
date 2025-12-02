@@ -98,3 +98,5 @@ PostgreSQL offers robustness, advanced SQL features, and excellent performance f
 * PostgreSQL: [https://www.postgresql.org/](https://www.postgresql.org)
 * MySQL: [https://www.mysql.com/](https://www.mysql.com)
 * MongoDB: [https://www.mongodb.com/](https://www.mongodb.com)
+
+*Last update: December 2025*
