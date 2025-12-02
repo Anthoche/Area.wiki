@@ -1,0 +1,164 @@
+## KiKonect Backend Interaction Diagrams
+
+This page gathers the main backend interaction flows in Mermaid. Each diagram explains how a request moves through the API, services, database, and executor so you can reason about changes safely.
+
+### System Overview
+Context: the web/mobile clients call the HTTP API. The API delegates to auth and workflow services, which read/write PostgreSQL tables (`users`, `workflows`, `workflow_runs`, `jobs`). The triggerer creates runs/jobs; the executor later POSTs jobs to external `action_url`s. Interval workflows are kicked by an internal scheduler loop.
+```mermaid
+flowchart LR
+  subgraph Frontend
+    Web[React/Vite]
+    Mobile[Flutter APK]
+  end
+
+  subgraph Backend
+    API[HTTP API]
+    AuthSvc[Auth Service]
+    WFSvc[Workflow Service]
+    Triggerer
+    Executor
+  end
+
+  subgraph DB[PostgreSQL]
+    Users[(users)]
+    Workflows[(workflows)]
+    Runs[(workflow_runs)]
+    Jobs[(jobs)]
+  end
+
+  Web -->|/login /register /workflows| API
+  Mobile -->|future| API
+  API --> AuthSvc
+  API --> WFSvc
+  AuthSvc --> Users
+  WFSvc --> Workflows
+  WFSvc --> Triggerer
+  Triggerer --> Runs
+  Triggerer --> Jobs
+  Executor --> Jobs
+  Executor -->|POST action_url| External[Action URL]
+  Jobs --> Runs
+  WFSvc -.scheduler/cron.-> Triggerer
+```
+
+### Auth: Register & Login
+Context: shows how accounts are created and authenticated. Register flow hashes the password, inserts the user, and returns it. Login loads the user by email, compares bcrypt, and returns the user or rejects.
+```mermaid
+sequenceDiagram
+  participant FE as Frontend
+  participant API as /register or /login
+  participant Auth as Auth Service
+  participant Store as DBStore
+  participant DB as PostgreSQL (users)
+
+  FE->>API: POST /register {email,password,firstname,lastname}
+  API->>Auth: Register(ctx, email, password, fn, ln)
+  Auth->>Auth: HashPassword(password)
+  Auth->>Store: Create(user, passwordHash)
+  Store->>DB: INSERT INTO users ...
+  DB-->>Store: new user id
+  Store-->>Auth: user with id
+  Auth-->>API: user (json)
+  API-->>FE: 201 Created
+
+  FE->>API: POST /login {email,password}
+  API->>Auth: Authenticate(ctx, email, password)
+  Auth->>Store: GetByEmail(email)
+  Store->>DB: SELECT ... FROM users WHERE email=$1
+  DB-->>Store: user row + password_hash
+  Store-->>Auth: user + hash
+  Auth->>Auth: CheckPassword(hash, password)
+  Auth-->>API: user
+  API-->>FE: 200 OK
+```
+
+### Workflow Creation
+Context: a client creates a workflow. The API validates JSON, the service enforces trigger rules (interval/manual/webhook), the store inserts the row, and the workflow is read back. For interval triggers, `next_run_at` may be initialized.
+```mermaid
+sequenceDiagram
+  participant FE as Frontend
+  participant API as POST /workflows
+  participant Svc as Workflow Service
+  participant Store as Workflow Store
+  participant DB as PostgreSQL (workflows)
+
+  FE->>API: POST /workflows {name, trigger_type, action_url, trigger_config}
+  API->>Svc: CreateWorkflow(ctx, payload)
+  Svc->>Svc: validate trigger_type/config
+  Svc->>Store: CreateWorkflow(...)
+  Store->>DB: INSERT INTO workflows (...)
+  DB-->>Store: id (+ next_run_at if interval)
+  Store->>DB: SELECT workflow by id
+  DB-->>Store: workflow row
+  Store-->>Svc: workflow
+  Svc-->>API: workflow
+  API-->>FE: 201 Created (workflow json)
+```
+
+### Manual Trigger (POST /workflows/{id}/trigger)
+Context: a user-triggered run. The API checks the workflow exists, then the triggerer creates a run + job with the payload. It returns 202 immediately; execution happens asynchronously in the executor.
+```mermaid
+sequenceDiagram
+  participant FE as Frontend
+  participant API as /workflows/{id}/trigger
+  participant Svc as Workflow Service
+  participant Triggerer
+  participant Store as Workflow Store
+  participant DB as PostgreSQL
+
+  FE->>API: POST payload
+  API->>Svc: Trigger(ctx, workflowID, payload)
+  Svc->>Store: GetWorkflow(id)
+  Store->>DB: SELECT workflow WHERE id=$1
+  DB-->>Store: workflow row
+  Store-->>Svc: workflow
+  Svc->>Triggerer: EnqueueRun(workflowID, payload)
+  Triggerer->>Store: CreateRun(workflowID)
+  Store->>DB: INSERT INTO workflow_runs
+  DB-->>Store: run id
+  Triggerer->>Store: CreateJob(workflowID, runID, payload)
+  Store->>DB: INSERT INTO jobs
+  DB-->>Store: job id
+  Triggerer-->>Svc: run (pending)
+  Svc-->>API: run
+  API-->>FE: 202 Accepted
+```
+
+### Webhook Trigger (POST /hooks/{token})
+Context: an external caller hits a tokenized URL. The service finds the webhook workflow by token, enqueues run + job, and returns 202. The payload is stored with the job and executed later.
+```mermaid
+sequenceDiagram
+  participant Ext as External Caller
+  participant API as /hooks/{token}
+  participant Svc as Workflow Service
+  participant Store as Workflow Store
+  participant Triggerer
+  participant DB as PostgreSQL
+
+  Ext->>API: POST /hooks/{token} {payload}
+  API->>Svc: TriggerWebhook(ctx, token, payload)
+  Svc->>Store: FindWorkflowByToken(token)
+  Store->>DB: SELECT ... WHERE trigger_type='webhook' AND trigger_config->>'token'=token
+  DB-->>Store: workflow row
+  Store-->>Svc: workflow
+  Svc->>Triggerer: EnqueueRun(workflowID, payload)
+  Triggerer->>Store: CreateRun / CreateJob
+  Store->>DB: INSERT run + job
+  Triggerer-->>Svc: run
+  Svc-->>API: run
+  API-->>Ext: 202 Accepted
+```
+
+### Interval Scheduler + Executor Loop
+Context: simplified view of the background workers.  
+- Scheduler: finds interval workflows that are due, advances `next_run_at`, enqueues runs/jobs.  
+- Executor: pulls the next pending job, POSTs it to `action_url`, and marks success/failure.
+```mermaid
+flowchart TD
+  Scheduler["Scheduler loop\n(every 30s)"] -->|due interval? claim & bump next_run_at| Enqueue[Enqueue run + job]
+  Enqueue --> Jobs[(jobs table)]
+  Executor["Executor loop\n(every 2s)"] -->|fetch next pending| Jobs
+  Jobs --> Executor
+  Executor -->|POST payload| Action[action_url]
+  Executor -->|mark success/failure| Jobs
+```
