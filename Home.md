@@ -6,7 +6,7 @@
 
 ## Project description
 
-More infos in the project [README]()
+More infos in the project [README](https://github.com/Anthoche/Area/blob/dev/README.md)
 <br>
 <br>
 <br>
