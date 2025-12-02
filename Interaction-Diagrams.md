@@ -162,3 +162,4 @@ flowchart TD
   Executor -->|POST payload| Action[action_url]
   Executor -->|mark success/failure| Jobs
 ```
+*Last update: December 2025*
