@@ -3,7 +3,7 @@
 This page gathers the main backend interaction flows in Mermaid. Each diagram explains how a request moves through the API, services, database, and executor so you can reason about changes safely.
 
 ### System Overview
-Context: the web/mobile clients call the HTTP API. The API delegates to auth and workflow services, which read/write PostgreSQL tables (`users`, `workflows`, `workflow_runs`, `jobs`). The triggerer creates runs/jobs; the executor later POSTs jobs to external `action_url`s. Interval workflows are kicked by an internal scheduler loop.
+Context: the web/mobile clients call the HTTP API. The API delegates to auth and workflow services, which read/write PostgreSQL tables (`users`, `workflows`, `workflow_runs`, `jobs`, `google_tokens`). The triggerer creates runs/jobs; the executor later POSTs jobs to external `action_url`s. Interval workflows are kicked by an internal scheduler loop. Non-manual workflows carry an `enabled` flag and can be started/stopped via API.
 ```mermaid
 flowchart LR
   subgraph Frontend
@@ -17,21 +17,26 @@ flowchart LR
     WFSvc[Workflow Service]
     Triggerer
     Executor
+    GoogleInt[Google Integration]
   end
 
   subgraph DB[PostgreSQL]
     Users[(users)]
-    Workflows[(workflows)]
+    Workflows[(workflows\nenabled)]
     Runs[(workflow_runs)]
     Jobs[(jobs)]
+    GTokens[(google_tokens)]
   end
 
   Web -->|/login /register /workflows| API
   Mobile -->|future| API
   API --> AuthSvc
   API --> WFSvc
+  API --> GoogleInt
   AuthSvc --> Users
   WFSvc --> Workflows
+  GoogleInt --> GTokens
+  GoogleInt -.actions/email/calendar.-> External[Google APIs]
   WFSvc --> Triggerer
   Triggerer --> Runs
   Triggerer --> Jobs
@@ -73,7 +78,7 @@ sequenceDiagram
 ```
 
 ### Workflow Creation
-Context: a client creates a workflow. The API validates JSON, the service enforces trigger rules (interval/manual/webhook), the store inserts the row, and the workflow is read back. For interval triggers, `next_run_at` may be initialized.
+Context: a client creates a workflow. The API validates JSON, the service enforces trigger rules (interval/manual/webhook), the store inserts the row, and the workflow is read back. For interval triggers, `enabled` defaults to false (no `next_run_at` until the user starts it).
 ```mermaid
 sequenceDiagram
   participant FE as Frontend
@@ -87,7 +92,7 @@ sequenceDiagram
   Svc->>Svc: validate trigger_type/config
   Svc->>Store: CreateWorkflow(...)
   Store->>DB: INSERT INTO workflows (...)
-  DB-->>Store: id (+ next_run_at if interval)
+  DB-->>Store: id (enabled=false if non-manual)
   Store->>DB: SELECT workflow by id
   DB-->>Store: workflow row
   Store-->>Svc: workflow
@@ -122,6 +127,26 @@ sequenceDiagram
   Triggerer-->>Svc: run (pending)
   Svc-->>API: run
   API-->>FE: 202 Accepted
+```
+
+### Start/Stop Non-Manual Workflow (POST /workflows/{id}/enabled?action=enable|disable)
+Context: non-manual workflows (interval/webhook) can be paused or resumed. Enabling an interval sets `next_run_at` to now so the scheduler picks it up on the next tick; disabling clears `next_run_at`.
+```mermaid
+sequenceDiagram
+  participant FE as Frontend
+  participant API as /workflows/{id}/enabled?action=enable|disable
+  participant Svc as Workflow Service
+  participant Store as Workflow Store
+  participant DB as PostgreSQL
+
+  FE->>API: POST action=enable/disable
+  API->>Svc: SetEnabled(ctx, id, enabled)
+  Svc->>Store: SetEnabled(id, enabled, now)
+  Store->>DB: UPDATE workflows SET enabled=?, next_run_at=?
+  DB-->>Store: rows affected
+  Store-->>Svc: ok
+  Svc-->>API: status enabled/disabled
+  API-->>FE: 200 OK
 ```
 
 ### Webhook Trigger (POST /hooks/{token})
