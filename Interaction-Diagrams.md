@@ -3,7 +3,7 @@
 This page gathers the main backend interaction flows in Mermaid. Each diagram explains how a request moves through the API, services, database, and executor so you can reason about changes safely.
 
 ### System Overview
-Context: the web/mobile clients call the HTTP API. The API delegates to auth and workflow services, which read/write PostgreSQL tables (`users`, `workflows`, `workflow_runs`, `jobs`, `google_tokens`). The triggerer creates runs/jobs; the executor later POSTs jobs to external `action_url`s. Interval workflows are kicked by an internal scheduler loop. Non-manual workflows carry an `enabled` flag and can be started/stopped via API.
+Context: the web/mobile clients call the HTTP API. The API delegates to auth and workflow services, which read/write PostgreSQL tables (`users`, `workflows`, `workflow_runs`, `jobs`, `google_tokens`, `github_tokens`). The triggerer creates runs/jobs; the executor later POSTs jobs to external `action_url`s. Interval workflows are kicked by an internal scheduler loop. Polling triggers (Gmail, GitHub, Weather, Reddit, YouTube) run in background pollers. Non-manual workflows carry an `enabled` flag and can be started/stopped via API. The API also exposes `/about.json` and `/docs/` for service discovery and API docs.
 ```mermaid
 flowchart LR
   subgraph Frontend
@@ -18,6 +18,13 @@ flowchart LR
     Triggerer
     Executor
     GoogleInt[Google Integration]
+    GithubInt[GitHub Integration]
+    Weather[Weather Poller]
+    Reddit[Reddit Poller]
+    YouTube[YouTube Poller]
+    DiscordInt[Discord Integration]
+    SlackInt[Slack Integration]
+    NotionInt[Notion Integration]
   end
 
   subgraph DB[PostgreSQL]
@@ -26,17 +33,27 @@ flowchart LR
     Runs[(workflow_runs)]
     Jobs[(jobs)]
     GTokens[(google_tokens)]
+    GHTokens[(github_tokens)]
   end
 
-  Web -->|/login /register /workflows| API
-  Mobile -->|future| API
+  Web -->|/login /register /workflows /about.json /docs| API
+  Mobile -->|API calls| API
   API --> AuthSvc
   API --> WFSvc
   API --> GoogleInt
+  API --> GithubInt
+  API --> DiscordInt
+  API --> SlackInt
+  API --> NotionInt
   AuthSvc --> Users
   WFSvc --> Workflows
   GoogleInt --> GTokens
+  GithubInt --> GHTokens
   GoogleInt -.actions/email/calendar.-> External[Google APIs]
+  GithubInt -.actions/issue/pr.-> External[GitHub APIs]
+  DiscordInt -.actions/message/embed.-> External[Discord API]
+  SlackInt -.actions/message/blocks.-> External[Slack API]
+  NotionInt -.actions/page/db.-> External[Notion API]
   WFSvc --> Triggerer
   Triggerer --> Runs
   Triggerer --> Jobs
@@ -44,6 +61,9 @@ flowchart LR
   Executor -->|POST action_url| External[Action URL]
   Jobs --> Runs
   WFSvc -.scheduler/cron.-> Triggerer
+  Weather -.poller.-> Triggerer
+  Reddit -.poller.-> Triggerer
+  YouTube -.poller.-> Triggerer
 ```
 
 ### Auth: Register & Login
@@ -78,7 +98,7 @@ sequenceDiagram
 ```
 
 ### Workflow Creation
-Context: a client creates a workflow. The API validates JSON, the service enforces trigger rules (interval/manual/webhook), the store inserts the row, and the workflow is read back. For interval triggers, `enabled` defaults to false (no `next_run_at` until the user starts it).
+Context: a client creates a workflow. The API validates JSON, the service enforces trigger rules (manual/webhook/interval + polling triggers), the store inserts the row, and the workflow is read back. For interval/polling triggers, `enabled` defaults to false (no `next_run_at` until the user starts it).
 ```mermaid
 sequenceDiagram
   participant FE as Frontend
@@ -98,6 +118,26 @@ sequenceDiagram
   Store-->>Svc: workflow
   Svc-->>API: workflow
   API-->>FE: 201 Created (workflow json)
+```
+
+### OAuth Login (Google/GitHub)
+Context: the frontend redirects users to the provider consent screen, then the backend exchanges the code for a token and stores it.
+```mermaid
+sequenceDiagram
+  participant FE as Frontend
+  participant API as /oauth/*/login
+  participant OAuth as Provider OAuth
+  participant DB as PostgreSQL (tokens)
+
+  FE->>API: GET /oauth/google/login or /oauth/github/login
+  API-->>FE: 302 redirect to provider consent
+  FE->>OAuth: authorize
+  OAuth-->>FE: redirect with code
+  FE->>API: GET /oauth/*/callback?code=...
+  API->>OAuth: exchange code for token
+  OAuth-->>API: access_token (+scope)
+  API->>DB: INSERT token
+  API-->>FE: token_id (+user info)
 ```
 
 ### Manual Trigger (POST /workflows/{id}/trigger)
@@ -187,4 +227,16 @@ flowchart TD
   Executor -->|POST payload| Action[action_url]
   Executor -->|mark success/failure| Jobs
 ```
-*Last update: December 2025*
+
+### Polling Triggers (Gmail/GitHub/Weather/Reddit/YouTube)
+Context: polling workers query external APIs on an interval, detect changes, and enqueue jobs for matching workflows.
+```mermaid
+flowchart TD
+  Poller["Poller loop\n(Gmail/GitHub/Weather/Reddit/YouTube)"] -->|ListWorkflowsByTrigger| Store[Workflow Store]
+  Store --> Poller
+  Poller -->|Fetch external data| APIs[External APIs]
+  Poller -->|New event? enqueue| Triggerer
+  Triggerer --> Runs[(workflow_runs)]
+  Triggerer --> Jobs[(jobs)]
+```
+*Last update: January 2026*
