@@ -3,7 +3,7 @@
 This page gathers the main backend interaction flows in Mermaid. Each diagram explains how a request moves through the API, services, database, and executor so you can reason about changes safely.
 
 ### System Overview
-Context: the web/mobile clients call the HTTP API. The API delegates to auth and workflow services, which read/write PostgreSQL tables (`users`, `workflows`, `workflow_runs`, `jobs`, `google_tokens`, `github_tokens`). The triggerer creates runs/jobs; the executor later POSTs jobs to external `action_url`s. Interval workflows are kicked by an internal scheduler loop. Polling triggers (Gmail, GitHub, Weather, Reddit, YouTube) run in background pollers. Non-manual workflows carry an `enabled` flag and can be started/stopped via API. The API also exposes `/about.json` and `/docs/` for service discovery and API docs.
+Context: the web/mobile clients call the HTTP API. The API delegates to auth and workflow services, which read/write PostgreSQL tables (`users`, `workflows`, `workflow_runs`, `jobs`, `google_tokens`, `github_tokens`). The triggerer creates runs/jobs; the executor later POSTs jobs to external `action_url`s. Interval workflows are kicked by an internal scheduler loop. Polling triggers (Gmail, GitHub, Weather, Reddit, YouTube, Air Quality, Crypto, NASA, Steam) run in background pollers. Non-manual workflows carry an `enabled` flag and can be started/stopped via API. The API also exposes `/about.json`, `/areas`, `/oauth/status`, and `/docs/` for discovery and API docs.
 ```mermaid
 flowchart LR
   subgraph Frontend
@@ -19,9 +19,14 @@ flowchart LR
     Executor
     GoogleInt[Google Integration]
     GithubInt[GitHub Integration]
+    TrelloInt[Trello Integration]
     Weather[Weather Poller]
     Reddit[Reddit Poller]
     YouTube[YouTube Poller]
+    AirQuality[Air Quality Poller]
+    Crypto[Crypto Poller]
+    NASA[NASA Poller]
+    Steam[Steam Poller]
     DiscordInt[Discord Integration]
     SlackInt[Slack Integration]
     NotionInt[Notion Integration]
@@ -42,6 +47,7 @@ flowchart LR
   API --> WFSvc
   API --> GoogleInt
   API --> GithubInt
+  API --> TrelloInt
   API --> DiscordInt
   API --> SlackInt
   API --> NotionInt
@@ -51,6 +57,7 @@ flowchart LR
   GithubInt --> GHTokens
   GoogleInt -.actions/email/calendar.-> External[Google APIs]
   GithubInt -.actions/issue/pr.-> External[GitHub APIs]
+  TrelloInt -.actions/card/list/move.-> External[Trello API]
   DiscordInt -.actions/message/embed.-> External[Discord API]
   SlackInt -.actions/message/blocks.-> External[Slack API]
   NotionInt -.actions/page/db.-> External[Notion API]
@@ -64,6 +71,10 @@ flowchart LR
   Weather -.poller.-> Triggerer
   Reddit -.poller.-> Triggerer
   YouTube -.poller.-> Triggerer
+  AirQuality -.poller.-> Triggerer
+  Crypto -.poller.-> Triggerer
+  NASA -.poller.-> Triggerer
+  Steam -.poller.-> Triggerer
 ```
 
 ### Auth: Register & Login
@@ -98,7 +109,7 @@ sequenceDiagram
 ```
 
 ### Workflow Creation
-Context: a client creates a workflow. The API validates JSON, the service enforces trigger rules (manual/webhook/interval + polling triggers), the store inserts the row, and the workflow is read back. For interval/polling triggers, `enabled` defaults to false (no `next_run_at` until the user starts it).
+Context: a client creates a workflow. The API validates JSON, the service enforces trigger rules (manual/webhook/interval + polling triggers), the store inserts the row, and the workflow is read back. For interval/polling triggers, `enabled` defaults to false (no `next_run_at` until the user starts it). Sensitive fields (e.g., `bot_token`, `token`, `api_key`) are encrypted in `trigger_config` before persistence.
 ```mermaid
 sequenceDiagram
   participant FE as Frontend
@@ -121,7 +132,7 @@ sequenceDiagram
 ```
 
 ### OAuth Login (Google/GitHub)
-Context: the frontend redirects users to the provider consent screen, then the backend exchanges the code for a token and stores it.
+Context: the frontend redirects users to the provider consent screen, then the backend exchanges the code for a token and stores it. If `user_id` is present (from an existing session), the token is attached to that user.
 ```mermaid
 sequenceDiagram
   participant FE as Frontend
@@ -228,11 +239,11 @@ flowchart TD
   Executor -->|mark success/failure| Jobs
 ```
 
-### Polling Triggers (Gmail/GitHub/Weather/Reddit/YouTube)
+### Polling Triggers (Gmail/GitHub/Weather/Reddit/YouTube/Air Quality/Crypto/NASA/Steam)
 Context: polling workers query external APIs on an interval, detect changes, and enqueue jobs for matching workflows.
 ```mermaid
 flowchart TD
-  Poller["Poller loop\n(Gmail/GitHub/Weather/Reddit/YouTube)"] -->|ListWorkflowsByTrigger| Store[Workflow Store]
+  Poller["Poller loop\n(Gmail/GitHub/Weather/Reddit/YouTube/Air Quality/Crypto/NASA/Steam)"] -->|ListWorkflowsByTrigger| Store[Workflow Store]
   Store --> Poller
   Poller -->|Fetch external data| APIs[External APIs]
   Poller -->|New event? enqueue| Triggerer
